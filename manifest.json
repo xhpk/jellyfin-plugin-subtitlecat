@@ -9,6 +9,14 @@
     "owner": "xhpk",
     "versions": [
       {
+        "checksum": "2a7fc746faaff7391dd3f55b2d5832c7",
+        "changelog": "Release 1.2.3",
+        "targetAbi": "10.11.0.0",
+        "sourceUrl": "https://github.com/xhpk/jellyfin-plugin-subtitlecat/releases/download/v1.2.3/Jellyfin.Plugin.SubtitleCat_1.2.3.zip",
+        "timestamp": "2026-12-06T14:16:41Z",
+        "version": "1.2.3"
+      },
+      {
         "checksum": "2da07ee1f13647ca9eb81885f0f1e370",
         "changelog": "Release 1.2.2",
         "targetAbi": "10.11.0.0",
