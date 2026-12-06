@@ -1,6 +1,6 @@
 # SubMichi — Jellyfin Subtitle Plugin
 
-[Español](README.md) | **English**
+[简体中文](README.md) | [Español](README.es.md) | **English**
 
 Subtitle provider plugin for [Jellyfin](https://jellyfin.org) that downloads subtitles from [subtitlecat.com](https://www.subtitlecat.com).
 

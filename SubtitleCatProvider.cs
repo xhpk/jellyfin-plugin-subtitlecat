@@ -88,7 +88,7 @@ public class SubtitleCatProvider : ISubtitleProvider
     // SubtitleCat indexes subtitles by release name, not by localized title or IMDB id,
     // so the media file name is the most reliable query. We fall back to the metadata
     // title (which Jellyfin may have localized, e.g. "Letras Robadas" for "Power Ballad").
-    private static List<string> BuildQueries(SubtitleSearchRequest request)
+    internal static List<string> BuildQueries(SubtitleSearchRequest request)
     {
         var queries = new List<string>();
 
@@ -117,8 +117,9 @@ public class SubtitleCatProvider : ISubtitleProvider
     }
 
     // Turns "Power.Ballad.2026.1080p.AMZN.WEB-DL...mkv" into "Power Ballad 2026",
-    // and "Show.Name.S01E02.1080p...mkv" into "Show Name S01E02".
-    private static string? QueryFromFileName(string? mediaPath)
+    // "Show.Name.S01E02.1080p...mkv" into "Show Name S01E02",
+    // and strips ad prefixes like "example.com@Show.Name.S01E02.mkv" to "Show Name S01E02".
+    internal static string? QueryFromFileName(string? mediaPath)
     {
         if (string.IsNullOrWhiteSpace(mediaPath))
             return null;
@@ -126,6 +127,14 @@ public class SubtitleCatProvider : ISubtitleProvider
         var name = Path.GetFileNameWithoutExtension(mediaPath);
         if (string.IsNullOrWhiteSpace(name))
             return null;
+
+        var atIndex = name.LastIndexOf('@');
+        if (atIndex >= 0 && atIndex < name.Length - 1)
+        {
+            var withoutPrefix = name[(atIndex + 1)..].Trim();
+            if (!string.IsNullOrWhiteSpace(withoutPrefix))
+                name = withoutPrefix;
+        }
 
         var cleaned = name.Replace('.', ' ').Replace('_', ' ').Replace('-', ' ');
         cleaned = MultiSpace.Replace(cleaned, " ").Trim();

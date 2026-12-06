@@ -62,10 +62,13 @@ jobs:
         run: |
           python3 - <<'EOF'
           import json, os
+          from datetime import datetime, timezone
           version = os.environ['VERSION']
           md5 = os.environ['MD5']
           repo = os.environ['GITHUB_REPOSITORY']
+          owner = repo.split('/')[0]
           url = f"https://github.com/{repo}/releases/download/v{version}/Jellyfin.Plugin.SubtitleCat_{version}.zip"
+          timestamp = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
           with open('manifest.json') as f:
               manifest = json.load(f)
@@ -75,13 +78,13 @@ jobs:
               "changelog": f"Release {version}",
               "targetAbi": "10.11.0.0",
               "sourceUrl": url,
-              "timestamp": "2026-05-14T00:00:00Z",
+              "timestamp": timestamp,
               "version": version
           }
 
           manifest[0]["guid"] = "b3c4d5e6-f7a8-9012-cdef-012345678901"
           manifest[0]["name"] = "SubMichi"
-          manifest[0]["owner"] = "vicvinue"
+          manifest[0]["owner"] = owner
           manifest[0]["imageUrl"] = f"https://raw.githubusercontent.com/{repo}/main/icon.png"
 
           manifest[0]['versions'].insert(0, new_version)
@@ -108,9 +111,9 @@ jobs:
           body: |
             ## SubtitleCat Plugin v${{ steps.version.outputs.VERSION }}
 
-            ### Instalación
-            Agrega el repositorio en Jellyfin → Panel de control → Complementos → Repositorios:
-            `https://raw.githubusercontent.com/vicvinue/jellyfin-plugin-subtitlecat/main/manifest.json`
+            ### 安装 / Instalación
+            在 Jellyfin 中添加存储库地址（控制台 → 插件 → 存储库）：
+            `https://raw.githubusercontent.com/${{ github.repository }}/main/manifest.json`
 
-            O descarga el zip y extrae en la carpeta de plugins de Jellyfin:
-            `<JellyfinData>/plugins/SubtitleCat_${{ steps.version.outputs.VERSION }}.0/`
+            或下载 zip 并解压到 Jellyfin 插件目录：
+            `<JellyfinData>/plugins/SubMichi_${{ steps.version.outputs.VERSION }}.0/`
