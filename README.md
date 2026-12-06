@@ -17,7 +17,23 @@ subtitlecat.com 按**发布名称（release name）**索引字幕，而非按本
 - **剧集**：清理分隔符并截取至 `SxxExx` 标记（如 `Show.Name.S01E02.1080p...mkv` → `Show Name S01E02`）
 - **电影**：清理分隔符并截取至年份（如 `Power.Ballad.2026.1080p.AMZN.WEB-DL...mkv` → `Power Ballad 2026`）
 
-仅当按文件名未搜索到任何结果时，才会回退使用 Jellyfin 元数据中的标题进行搜索。搜索到匹配页面后，插件会并发抓取前 8 个结果页中的 `.srt` 字幕并按请求语言过滤。
+仅当按文件名未搜索到可用字幕时，才会回退使用 Jellyfin 元数据中的标题进行搜索。对于可识别的番号查询（如 `ATID-683`、`FC2-PPV-1234567`），先过滤番号不符的结果，兼容大小写及空格、点号、下划线、连字符等不同写法。
+
+### 中文字幕选择优先级
+
+请求中文（`chi` / `zho`）时，以搜索结果中的 **`(translated from …)`** 标记判断源语言，按以下顺序检查：
+
+1. `(translated from Chinese)`，并带有 `.zh-cn(by transub)` 标记。
+2. 其他 `(translated from Chinese)`。
+3. `(translated from Japanese)`。
+4. 没有标明来源。
+5. `(translated from English)`、`(translated from Vietnamese)` 等其他语言来源。
+
+文件名中的 `.ja`、`.en` 或 `whisperjav` 等文字不会覆盖网站的来源标记；仅带 Transub 标记而来源不是中文，也不会被提升到第一档。
+
+插件按档位分批进入详情页，提取实际存在的 `.srt` 下载链接。每批最多检查 3 页，同档候选会全部检查；当前档没有可用中文链接时才进入下一档，找到后返回该档候选。同档内依次优先 `zh-CN → zh → zh-TW`、用户好评、下载量，再以非 BOT 和标题相似度辅助排序。保留通用中文、繁体中文兜底，不进行繁简转换。来源标记用于选择偏好，不保证翻译质量或时间轴准确。
+
+其他目标语言继续使用原有的最多 3 页首轮、无结果时追加 2 页的检查方式。
 
 ## 安装
 
@@ -36,7 +52,7 @@ subtitlecat.com 按**发布名称（release name）**索引字幕，而非按本
 1. 从 [Releases](https://github.com/vicvinue/jellyfin-plugin-subtitlecat/releases) 下载最新版本的 zip 压缩包
 2. 解压到 Jellyfin 的插件目录中：
    ```
-   <JellyfinData>/plugins/SubMichi_1.2.0.0/
+   <JellyfinData>/plugins/SubMichi_1.2.4.0/
    ```
 3. 重启 Jellyfin
 

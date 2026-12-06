@@ -27,7 +27,7 @@ public class SubtitleCatProvider : ISubtitleProvider, IDisposable
     private static readonly TimeSpan RequestTimeout = TimeSpan.FromSeconds(15);
     private const int MaxConcurrentRequests = 4;
     private const int MinRequestIntervalMs = 50;
-    private const int PrimaryDetailFetchCount = 3;
+    private const int DetailFetchBatchSize = 3;
     private const int FallbackDetailFetchCount = 2;
     private const long RecentAutomatedDownloadTtlMs = 30_000;
     private const long ResultIndexTtlMs = 300_000;
@@ -55,12 +55,19 @@ public class SubtitleCatProvider : ISubtitleProvider, IDisposable
     private static readonly Regex TableRowRegex =
         new(@"<tr\b[^>]*>(.*?)</tr>", RegexOptions.Singleline | RegexOptions.IgnoreCase | RegexOptions.Compiled);
     private static readonly Regex SearchAnchorRegex =
-        new(@"<a\b[^>]*href=""(subs/(\d+)/([^""]+)\.html)""[^>]*>(.*?)</a>",
+        new(@"<a\b[^>]*href=""(subs/(\d+)/([^""]+)\.html)""[^>]*>(.*?)</a>(?:\s*(?<source>\(\s*translated\s+from\s+[^)]+\)))?",
             RegexOptions.Singleline | RegexOptions.IgnoreCase | RegexOptions.Compiled);
     private static readonly Regex DownloadsMetricRegex =
         new(@"([\d,]+)\s*(?:<span[^>]*>)?\s*downloads\b", RegexOptions.IgnoreCase | RegexOptions.Compiled);
     private static readonly Regex HtmlTagRegex =
         new(@"<[^>]+>", RegexOptions.Compiled);
+    private static readonly Regex TranslationSourceRegex =
+        new(@"\(\s*translated\s+from\s+([^)]+)\)", RegexOptions.IgnoreCase | RegexOptions.Compiled);
+    private static readonly Regex TransubChineseRegex =
+        new(@"\bzh[-_]cn\s*\(\s*by\s+transub\s*\)", RegexOptions.IgnoreCase | RegexOptions.Compiled);
+    private static readonly Regex JavCodeQueryRegex =
+        new(@"^(?<prefix>[a-z]{2,10}|fc2(?:[\s._-]*ppv)?)[\s._-]*(?<number>\d{3,9})$",
+            RegexOptions.IgnoreCase | RegexOptions.Compiled);
 
     private static readonly Dictionary<string, string[]> LangMap = new(StringComparer.OrdinalIgnoreCase)
     {
@@ -254,6 +261,10 @@ public class SubtitleCatProvider : ISubtitleProvider, IDisposable
                 if (results.Count > 0)
                     break;
             }
+            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+            {
+                throw;
+            }
             catch (Exception ex)
             {
                 _logger.LogError(ex, "SubtitleCat search failed for query: {Query}", query);
@@ -293,38 +304,92 @@ public class SubtitleCatProvider : ISubtitleProvider, IDisposable
 
         var searchHtml = await GetStringThrottledAsync(client, searchUrl, cancellationToken).ConfigureAwait(false);
 
+        var preferChineseSources = CanonicalizeLanguage(requestedIso) == "zho";
         var rankedRows = ParseSearchRows(searchHtml, query)
             .OrderByDescending(r => r.MatchedTokenCount)
-            .ThenBy(r => r.IsBot)
+            .ThenBy(r => preferChineseSources ? r.SourcePriority : 0)
+            .ThenBy(r => !preferChineseSources && r.IsBot)
             .ThenByDescending(r => r.HasThumbsUp)
             .ThenByDescending(r => r.Downloads)
+            .ThenBy(r => r.IsBot)
             .ThenByDescending(r => r.JaccardSimilarity)
             .ToList();
 
         if (rankedRows.Count == 0)
             return new List<RemoteSubtitleInfo>();
 
-        var primaryRows = rankedRows.Take(PrimaryDetailFetchCount).ToList();
-        var candidates = await FetchDetailPagesAsync(client, primaryRows, targetLangCodes, requestedIso, cancellationToken)
-            .ConfigureAwait(false);
-
-        if (candidates.Count == 0 && rankedRows.Count > PrimaryDetailFetchCount)
+        var candidates = new List<SubtitleCandidate>();
+        if (preferChineseSources)
         {
-            var fallbackRows = rankedRows.Skip(PrimaryDetailFetchCount).Take(FallbackDetailFetchCount).ToList();
-            var fallbackCandidates = await FetchDetailPagesAsync(client, fallbackRows, targetLangCodes, requestedIso, cancellationToken)
-                .ConfigureAwait(false);
-            candidates.AddRange(fallbackCandidates);
+            // Finish each matching/source tier before considering a lower one. Finding
+            // zh-TW in the first batch must not hide zh-CN later in the same tier.
+            foreach (var tier in rankedRows.GroupBy(r => (r.MatchedTokenCount, r.SourcePriority)))
+            {
+                foreach (var batch in tier.Chunk(DetailFetchBatchSize))
+                {
+                    cancellationToken.ThrowIfCancellationRequested();
+                    candidates.AddRange(await FetchDetailPagesAsync(client, batch, targetLangCodes, requestedIso, cancellationToken)
+                        .ConfigureAwait(false));
+                }
+
+                if (candidates.Count > 0)
+                    break;
+            }
+        }
+        else
+        {
+            candidates.AddRange(await FetchDetailPagesAsync(client, rankedRows.Take(DetailFetchBatchSize), targetLangCodes, requestedIso, cancellationToken)
+                .ConfigureAwait(false));
+            if (candidates.Count == 0)
+            {
+                candidates.AddRange(await FetchDetailPagesAsync(client, rankedRows.Skip(DetailFetchBatchSize).Take(FallbackDetailFetchCount), targetLangCodes, requestedIso, cancellationToken)
+                    .ConfigureAwait(false));
+            }
         }
 
         return candidates
             .OrderByDescending(c => c.Row.MatchedTokenCount)
-            .ThenBy(c => c.Row.IsBot)
+            .ThenBy(c => preferChineseSources ? c.Row.SourcePriority : 0)
+            .ThenBy(c => !preferChineseSources && c.Row.IsBot)
             .ThenBy(c => c.LangPriority)
             .ThenByDescending(c => c.Row.HasThumbsUp)
             .ThenByDescending(c => c.Row.Downloads)
+            .ThenBy(c => c.Row.IsBot)
             .ThenByDescending(c => c.Row.JaccardSimilarity)
             .Select(c => c.Info)
+            .DistinctBy(info => info.Id, StringComparer.Ordinal)
             .ToList();
+    }
+
+    private static int GetSourcePriority(string rowText)
+    {
+        // The site's explicit source label wins over .ja/.en in the release name.
+        var source = TranslationSourceRegex.Match(rowText);
+        if (!source.Success)
+            return 3;
+
+        return source.Groups[1].Value.Trim().ToLowerInvariant() switch
+        {
+            "chinese" => TransubChineseRegex.IsMatch(rowText) ? 0 : 1,
+            "japanese" => 2,
+            _ => 4,
+        };
+    }
+
+    private static bool MatchesJavCode(string query, string title)
+    {
+        var code = JavCodeQueryRegex.Match(query);
+        if (!code.Success)
+            return true;
+
+        var prefix = code.Groups["prefix"].Value;
+        var prefixPattern = prefix.StartsWith("fc2", StringComparison.OrdinalIgnoreCase)
+            ? @"fc2(?:[\s._-]*ppv)?"
+            : Regex.Escape(prefix);
+        var number = code.Groups["number"].Value;
+        return Regex.IsMatch(title,
+            $@"(?<![a-z0-9]){prefixPattern}[\s._-]*{number}(?![a-z0-9])",
+            RegexOptions.IgnoreCase);
     }
 
     private async Task<List<SubtitleCandidate>> FetchDetailPagesAsync(
@@ -376,6 +441,10 @@ public class SubtitleCatProvider : ISubtitleProvider, IDisposable
                 }
                 return pageResults;
             }
+            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+            {
+                throw;
+            }
             catch (Exception ex)
             {
                 _logger.LogWarning(ex, "SubtitleCat: error fetching {Url}", row.RelUrl);
@@ -418,7 +487,8 @@ public class SubtitleCatProvider : ISubtitleProvider, IDisposable
             }
 
             var (matchedCount, jaccard) = ScoreTitleMatch(queryTokens, title);
-            rows.Add(new SearchRow(relUrl, title, isBot, hasThumbsUp, downloads, matchedCount, jaccard));
+            var rowText = StripHtmlTags(WebUtility.HtmlDecode(rowHtml));
+            rows.Add(new SearchRow(relUrl, title, GetSourcePriority(rowText), isBot, hasThumbsUp, downloads, matchedCount, jaccard));
         }
 
         if (rows.Count == 0)
@@ -432,11 +502,15 @@ public class SubtitleCatProvider : ISubtitleProvider, IDisposable
                 var isBot = title.Contains("++BOT++", StringComparison.OrdinalIgnoreCase)
                     || relUrl.Contains("%2B%2BBOT%2B%2B", StringComparison.OrdinalIgnoreCase);
                 var (matchedCount, jaccard) = ScoreTitleMatch(queryTokens, title);
-                rows.Add(new SearchRow(relUrl, title, isBot, false, 0, matchedCount, jaccard));
+                var sourceText = $"{title} {WebUtility.HtmlDecode(anchor.Groups["source"].Value)}";
+                rows.Add(new SearchRow(relUrl, title, GetSourcePriority(sourceText), isBot, false, 0, matchedCount, jaccard));
             }
         }
 
         return rows
+            .Where(r => MatchesJavCode(query, r.Title))
+            // Equivalent code spellings (ATID683 / ATID-683 / ATID 683) are equally exact.
+            .Select(r => JavCodeQueryRegex.IsMatch(query) ? r with { MatchedTokenCount = queryTokens.Count } : r)
             .DistinctBy(r => r.RelUrl, StringComparer.OrdinalIgnoreCase)
             .ToList();
     }
@@ -659,6 +733,7 @@ public class SubtitleCatProvider : ISubtitleProvider, IDisposable
     private sealed record SearchRow(
         string RelUrl,
         string Title,
+        int SourcePriority,
         bool IsBot,
         bool HasThumbsUp,
         int Downloads,

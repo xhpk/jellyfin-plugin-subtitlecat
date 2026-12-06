@@ -1,6 +1,6 @@
 {
   "category": "Subtitles",
-  "changelog": "Renombrado a SubMichi",
+  "changelog": "Prioritize Chinese subtitle sources and improve detail-page fallback.",
   "description": "Descarga subtítulos desde SubtitleCat (subtitlecat.com). Sin API key. Compatible con películas y series.",
   "guid": "b3c4d5e6-f7a8-9012-cdef-012345678901",
   "name": "SubMichi",
@@ -8,7 +8,7 @@
   "owner": "vicvinue",
   "targetAbi": "10.11.0.0",
   "timestamp": "2026-05-14T00:00:00.0000000Z",
-  "version": "1.0.0",
+  "version": "1.2.4",
   "status": "Active",
   "autoUpdate": false,
   "assemblies": ["Jellyfin.Plugin.SubtitleCat.dll"]
