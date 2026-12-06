@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
@@ -28,9 +29,13 @@ public class SubtitleCatProvider : ISubtitleProvider, IDisposable
     private const int MinRequestIntervalMs = 50;
     private const int PrimaryDetailFetchCount = 3;
     private const int FallbackDetailFetchCount = 2;
+    private const long RecentAutomatedDownloadTtlMs = 30_000;
+    private const long ResultIndexTtlMs = 300_000;
 
     private readonly SemaphoreSlim _concurrencyGate = new(MaxConcurrentRequests, MaxConcurrentRequests);
     private readonly SemaphoreSlim _paceGate = new(1, 1);
+    private readonly ConcurrentDictionary<string, (string MediaKey, long ExpiresAtMs)> _automatedResultIndex = new(StringComparer.Ordinal);
+    private readonly ConcurrentDictionary<string, long> _recentAutomatedDownloads = new(StringComparer.OrdinalIgnoreCase);
     private long _nextRequestTimestamp;
 
     private static readonly Regex EpisodeToken =
@@ -208,8 +213,23 @@ public class SubtitleCatProvider : ISubtitleProvider, IDisposable
         var results = new List<RemoteSubtitleInfo>();
 
         var requestedIso = request.Language ?? "eng";
+        var canonicalLang = CanonicalizeLanguage(requestedIso);
         if (!LangMap.TryGetValue(requestedIso, out var targetLangCodes))
             targetLangCodes = new[] { requestedIso.Length == 3 ? requestedIso[..2] : requestedIso };
+
+        var mediaKey = BuildMediaDedupeKey(request, canonicalLang);
+        var mediaLabel = !string.IsNullOrWhiteSpace(request.MediaPath)
+            ? Path.GetFileName(request.MediaPath)
+            : (request.Name ?? request.SeriesName ?? "unknown");
+
+        if (request.IsAutomated && IsRecentlyDownloaded(mediaKey))
+        {
+            _logger.LogInformation(
+                "SubtitleCat skipped duplicate automated search for {Media} ({Lang}) - already downloaded recently",
+                mediaLabel,
+                canonicalLang);
+            return results;
+        }
 
         var queries = BuildQueries(request);
         if (queries.Count == 0)
@@ -240,7 +260,24 @@ public class SubtitleCatProvider : ISubtitleProvider, IDisposable
             }
         }
 
-        _logger.LogDebug("SubtitleCat found {Count} subtitles ({Tried} queries tried)", results.Count, queries.Count);
+        if (request.IsAutomated && results.Count > 0)
+        {
+            var expiresAtMs = Environment.TickCount64 + ResultIndexTtlMs;
+            foreach (var r in results)
+            {
+                _automatedResultIndex[r.Id] = (mediaKey, expiresAtMs);
+            }
+            PruneExpiredAutomatedState();
+        }
+
+        _logger.LogInformation(
+            "SubtitleCat search {Media} [{Query}] ({Lang}, auto={IsAutomated}) -> {Count} match(es), top: {TopName}",
+            mediaLabel,
+            queries[0],
+            canonicalLang,
+            request.IsAutomated,
+            results.Count,
+            results.FirstOrDefault()?.Name ?? "(none)");
         return results;
     }
 
@@ -539,12 +576,78 @@ public class SubtitleCatProvider : ISubtitleProvider, IDisposable
         await response.Content.CopyToAsync(buffer, cancellationToken).ConfigureAwait(false);
         buffer.Position = 0;
 
+        if (buffer.Length > 0 && _automatedResultIndex.TryRemove(id, out var automatedEntry))
+        {
+            var nowMs = Environment.TickCount64;
+            if (automatedEntry.ExpiresAtMs >= nowMs)
+            {
+                _recentAutomatedDownloads[automatedEntry.MediaKey] = nowMs + RecentAutomatedDownloadTtlMs;
+            }
+        }
+
+        _logger.LogInformation(
+            "SubtitleCat downloaded {FileName} ({Lang}, {Bytes} bytes)",
+            Path.GetFileName(url),
+            string.IsNullOrEmpty(language) ? "unknown" : language,
+            buffer.Length);
+
         return new SubtitleResponse
         {
             Format = "srt",
             Language = language,
             Stream = buffer,
         };
+    }
+
+    private static string CanonicalizeLanguage(string? iso)
+    {
+        if (string.IsNullOrWhiteSpace(iso))
+            return "eng";
+
+        var trimmed = iso.Trim();
+        return trimmed.Equals("chi", StringComparison.OrdinalIgnoreCase)
+            || trimmed.Equals("zho", StringComparison.OrdinalIgnoreCase)
+            ? "zho"
+            : trimmed.ToLowerInvariant();
+    }
+
+    private static string BuildMediaDedupeKey(SubtitleSearchRequest request, string canonicalLang)
+    {
+        var mediaIdentity = !string.IsNullOrWhiteSpace(request.MediaPath)
+            ? request.MediaPath
+            : $"{request.Name}|{request.SeriesName}|{request.ParentIndexNumber}|{request.IndexNumber}";
+        return $"{canonicalLang}|{mediaIdentity}";
+    }
+
+    private bool IsRecentlyDownloaded(string mediaKey)
+    {
+        if (!_recentAutomatedDownloads.TryGetValue(mediaKey, out var expiresAtMs))
+            return false;
+
+        if (expiresAtMs >= Environment.TickCount64)
+            return true;
+
+        _recentAutomatedDownloads.TryRemove(mediaKey, out _);
+        return false;
+    }
+
+    private void PruneExpiredAutomatedState()
+    {
+        if (_automatedResultIndex.Count <= 256 && _recentAutomatedDownloads.Count <= 256)
+            return;
+
+        var nowMs = Environment.TickCount64;
+        foreach (var pair in _automatedResultIndex)
+        {
+            if (pair.Value.ExpiresAtMs < nowMs)
+                _automatedResultIndex.TryRemove(pair.Key, out _);
+        }
+
+        foreach (var pair in _recentAutomatedDownloads)
+        {
+            if (pair.Value < nowMs)
+                _recentAutomatedDownloads.TryRemove(pair.Key, out _);
+        }
     }
 
     public void Dispose()
