@@ -2,6 +2,8 @@
 
 **简体中文** | [Español](README.es.md) | [English](README.en.md)
 
+> 项目源来源：[vicvinue/jellyfin-plugin-subtitlecat](https://github.com/vicvinue/jellyfin-plugin-subtitlecat)
+
 适用于 [Jellyfin](https://jellyfin.org) 的字幕提供商插件，可从 [subtitlecat.com](https://www.subtitlecat.com) 搜索并下载 `.srt` 字幕。
 
 - 无需 API Key，无需注册账号
