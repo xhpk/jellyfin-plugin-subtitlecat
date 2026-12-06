@@ -1,7 +1,9 @@
 using System;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.IO;
 using System.Linq;
+using System.Net;
 using System.Net.Http;
 using System.Text;
 using System.Text.RegularExpressions;
@@ -15,11 +17,21 @@ using Microsoft.Extensions.Logging;
 
 namespace Jellyfin.Plugin.SubtitleCat;
 
-public class SubtitleCatProvider : ISubtitleProvider
+public class SubtitleCatProvider : ISubtitleProvider, IDisposable
 {
     private readonly ILogger<SubtitleCatProvider> _logger;
     private readonly IHttpClientFactory _httpClientFactory;
     private const string BaseUrl = "https://www.subtitlecat.com";
+    private const string UserAgent = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36";
+    private static readonly TimeSpan RequestTimeout = TimeSpan.FromSeconds(15);
+    private const int MaxConcurrentRequests = 4;
+    private const int MinRequestIntervalMs = 50;
+    private const int PrimaryDetailFetchCount = 3;
+    private const int FallbackDetailFetchCount = 2;
+
+    private readonly SemaphoreSlim _concurrencyGate = new(MaxConcurrentRequests, MaxConcurrentRequests);
+    private readonly SemaphoreSlim _paceGate = new(1, 1);
+    private long _nextRequestTimestamp;
 
     private static readonly Regex EpisodeToken =
         new(@"\bS(\d{1,2})E(\d{1,3})\b", RegexOptions.IgnoreCase | RegexOptions.Compiled);
@@ -27,6 +39,23 @@ public class SubtitleCatProvider : ISubtitleProvider
         new(@"\b(?:19|20)\d{2}\b", RegexOptions.Compiled);
     private static readonly Regex MultiSpace =
         new(@"\s+", RegexOptions.Compiled);
+    private static readonly Regex BracketTagRegex =
+        new(@"\[[^\]]*\]|【[^】]*】", RegexOptions.Compiled);
+    private static readonly Regex TrailingCodeSuffixRegex =
+        new(@"(\d)(?:[-_\.\s]+(?:uc|ch|chs|cht|cn|sub|uncensored|leak|fhd|uhd|hdr|vr|4k|8k|hd|cd\d+|part\d+|pt\d+|中字|中文字幕|无码|破解|高清|[uc]))+$",
+            RegexOptions.IgnoreCase | RegexOptions.Compiled);
+    private static readonly Regex QualityToken =
+        new(@"\b(?:480p|720p|1080p|2160p|4k|8k|uhd|fhd|hdrip|web[-\s]?dl|webrip|bluray|blu[-\s]?ray|bdrip|dvdrip|remux|x264|x265|h\.?264|h\.?265|hevc|av1|aac|dts|ac3|atmos|proper|repack)\b",
+            RegexOptions.IgnoreCase | RegexOptions.Compiled);
+    private static readonly Regex TableRowRegex =
+        new(@"<tr\b[^>]*>(.*?)</tr>", RegexOptions.Singleline | RegexOptions.IgnoreCase | RegexOptions.Compiled);
+    private static readonly Regex SearchAnchorRegex =
+        new(@"<a\b[^>]*href=""(subs/(\d+)/([^""]+)\.html)""[^>]*>(.*?)</a>",
+            RegexOptions.Singleline | RegexOptions.IgnoreCase | RegexOptions.Compiled);
+    private static readonly Regex DownloadsMetricRegex =
+        new(@"([\d,]+)\s*(?:<span[^>]*>)?\s*downloads\b", RegexOptions.IgnoreCase | RegexOptions.Compiled);
+    private static readonly Regex HtmlTagRegex =
+        new(@"<[^>]+>", RegexOptions.Compiled);
 
     private static readonly Dictionary<string, string[]> LangMap = new(StringComparer.OrdinalIgnoreCase)
     {
@@ -38,7 +67,8 @@ public class SubtitleCatProvider : ISubtitleProvider
         {"ita", new[]{"it"}},
         {"jpn", new[]{"ja"}},
         {"kor", new[]{"ko"}},
-        {"zho", new[]{"zh", "zh-CN", "zh-TW"}},
+        {"zho", new[]{"zh-CN", "zh", "zh-TW"}},
+        {"chi", new[]{"zh-CN", "zh", "zh-TW"}},
         {"ara", new[]{"ar"}},
         {"rus", new[]{"ru"}},
         {"nld", new[]{"nl"}},
@@ -118,7 +148,8 @@ public class SubtitleCatProvider : ISubtitleProvider
 
     // Turns "Power.Ballad.2026.1080p.AMZN.WEB-DL...mkv" into "Power Ballad 2026",
     // "Show.Name.S01E02.1080p...mkv" into "Show Name S01E02",
-    // and strips ad prefixes like "example.com@Show.Name.S01E02.mkv" to "Show Name S01E02".
+    // strips ad prefixes like "example.com@Show.Name.S01E02.mkv",
+    // bracketed tags like "[HD]" / "【中字】", and trailing release suffixes like "-U" / "-UC" / "-C".
     internal static string? QueryFromFileName(string? mediaPath)
     {
         if (string.IsNullOrWhiteSpace(mediaPath))
@@ -136,8 +167,16 @@ public class SubtitleCatProvider : ISubtitleProvider
                 name = withoutPrefix;
         }
 
+        var withoutBrackets = BracketTagRegex.Replace(name, " ").Trim();
+        name = !string.IsNullOrWhiteSpace(withoutBrackets)
+            ? withoutBrackets
+            : name.Replace('[', ' ').Replace(']', ' ').Replace('【', ' ').Replace('】', ' ');
+
+        name = TrailingCodeSuffixRegex.Replace(name, "$1");
+
         var cleaned = name.Replace('.', ' ').Replace('_', ' ').Replace('-', ' ');
         cleaned = MultiSpace.Replace(cleaned, " ").Trim();
+        cleaned = TrailingCodeSuffixRegex.Replace(cleaned, "$1").Trim();
 
         var ep = EpisodeToken.Match(cleaned);
         if (ep.Success)
@@ -147,7 +186,19 @@ public class SubtitleCatProvider : ISubtitleProvider
         if (yr.Success)
             return cleaned[..(yr.Index + yr.Length)].Trim();
 
+        var quality = QualityToken.Match(cleaned);
+        if (quality.Success && quality.Index > 0)
+            return cleaned[..quality.Index].Trim();
+
         return cleaned;
+    }
+
+    private HttpClient CreateHttpClient()
+    {
+        var client = _httpClientFactory.CreateClient();
+        client.Timeout = RequestTimeout;
+        client.DefaultRequestHeaders.UserAgent.ParseAdd(UserAgent);
+        return client;
     }
 
     public async Task<IEnumerable<RemoteSubtitleInfo>> Search(
@@ -164,9 +215,7 @@ public class SubtitleCatProvider : ISubtitleProvider
         if (queries.Count == 0)
             return results;
 
-        var client = _httpClientFactory.CreateClient();
-        client.DefaultRequestHeaders.UserAgent.ParseAdd(
-            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36");
+        using var client = CreateHttpClient();
 
         var seenIds = new HashSet<string>(StringComparer.Ordinal);
         foreach (var query in queries)
@@ -205,63 +254,268 @@ public class SubtitleCatProvider : ISubtitleProvider
         var searchUrl = $"{BaseUrl}/index.php?search={Uri.EscapeDataString(query)}";
         _logger.LogDebug("SubtitleCat search: {Url}", searchUrl);
 
-        var searchHtml = await client.GetStringAsync(searchUrl, cancellationToken).ConfigureAwait(false);
+        var searchHtml = await GetStringThrottledAsync(client, searchUrl, cancellationToken).ConfigureAwait(false);
 
-        var pageLinks = Regex.Matches(searchHtml, @"href=""(subs/(\d+)/([^""]+)\.html)""")
-            .Cast<Match>()
-            .Select(m => (RelUrl: m.Groups[1].Value, Id: m.Groups[2].Value, File: m.Groups[3].Value))
-            .DistinctBy(x => x.Id)
-            .Take(8)
+        var rankedRows = ParseSearchRows(searchHtml, query)
+            .OrderByDescending(r => r.MatchedTokenCount)
+            .ThenBy(r => r.IsBot)
+            .ThenByDescending(r => r.HasThumbsUp)
+            .ThenByDescending(r => r.Downloads)
+            .ThenByDescending(r => r.JaccardSimilarity)
             .ToList();
 
-        var tasks = pageLinks.Select(async link =>
+        if (rankedRows.Count == 0)
+            return new List<RemoteSubtitleInfo>();
+
+        var primaryRows = rankedRows.Take(PrimaryDetailFetchCount).ToList();
+        var candidates = await FetchDetailPagesAsync(client, primaryRows, targetLangCodes, requestedIso, cancellationToken)
+            .ConfigureAwait(false);
+
+        if (candidates.Count == 0 && rankedRows.Count > PrimaryDetailFetchCount)
+        {
+            var fallbackRows = rankedRows.Skip(PrimaryDetailFetchCount).Take(FallbackDetailFetchCount).ToList();
+            var fallbackCandidates = await FetchDetailPagesAsync(client, fallbackRows, targetLangCodes, requestedIso, cancellationToken)
+                .ConfigureAwait(false);
+            candidates.AddRange(fallbackCandidates);
+        }
+
+        return candidates
+            .OrderByDescending(c => c.Row.MatchedTokenCount)
+            .ThenBy(c => c.Row.IsBot)
+            .ThenBy(c => c.LangPriority)
+            .ThenByDescending(c => c.Row.HasThumbsUp)
+            .ThenByDescending(c => c.Row.Downloads)
+            .ThenByDescending(c => c.Row.JaccardSimilarity)
+            .Select(c => c.Info)
+            .ToList();
+    }
+
+    private async Task<List<SubtitleCandidate>> FetchDetailPagesAsync(
+        HttpClient client,
+        IEnumerable<SearchRow> rows,
+        string[] targetLangCodes,
+        string requestedIso,
+        CancellationToken cancellationToken)
+    {
+        var tasks = rows.Select(async row =>
         {
             try
             {
-                var pageUrl = $"{BaseUrl}/{link.RelUrl}";
-                var pageHtml = await client.GetStringAsync(pageUrl, cancellationToken).ConfigureAwait(false);
+                var pageUrl = $"{BaseUrl}/{row.RelUrl.TrimStart('/')}";
+                var pageHtml = await GetStringThrottledAsync(client, pageUrl, cancellationToken).ConfigureAwait(false);
 
                 var srtLinks = Regex.Matches(pageHtml, @"href=""(/subs/\d+/[^""]+\.srt)""")
                     .Cast<Match>()
-                    .Select(m => m.Groups[1].Value)
+                    .Select(m => WebUtility.HtmlDecode(m.Groups[1].Value))
+                    .Distinct(StringComparer.OrdinalIgnoreCase)
                     .ToList();
 
-                var pageResults = new List<RemoteSubtitleInfo>();
+                var pageResults = new List<SubtitleCandidate>();
                 foreach (var srtUrl in srtLinks)
                 {
                     var detectedLang = ExtractLangSuffix(srtUrl);
                     if (detectedLang == null) continue;
 
-                    var matchesRequested = targetLangCodes.Any(code =>
-                        string.Equals(detectedLang, code, StringComparison.OrdinalIgnoreCase));
-                    if (!matchesRequested) continue;
+                    var langPriority = GetLanguagePriority(detectedLang, targetLangCodes);
+                    if (langPriority == int.MaxValue) continue;
 
                     var isoLang = ReverseLangMap.TryGetValue(detectedLang, out var iso) ? iso : requestedIso;
-                    var displayName = Path.GetFileNameWithoutExtension(srtUrl);
+                    var displayName = Uri.UnescapeDataString(Path.GetFileNameWithoutExtension(srtUrl));
                     var fullUrl = BaseUrl + srtUrl;
 
-                    pageResults.Add(new RemoteSubtitleInfo
-                    {
-                        Id = EncodeId(fullUrl),
-                        Name = displayName,
-                        ThreeLetterISOLanguageName = isoLang,
-                        Format = "srt",
-                        ProviderName = Name,
-                        Forced = false,
-                        HearingImpaired = false,
-                    });
+                    pageResults.Add(new SubtitleCandidate(
+                        row,
+                        langPriority,
+                        new RemoteSubtitleInfo
+                        {
+                            Id = EncodeId(fullUrl),
+                            Name = displayName,
+                            ThreeLetterISOLanguageName = isoLang,
+                            Format = "srt",
+                            ProviderName = Name,
+                            Forced = false,
+                            HearingImpaired = false,
+                        }));
                 }
                 return pageResults;
             }
             catch (Exception ex)
             {
-                _logger.LogWarning(ex, "SubtitleCat: error fetching {Url}", link.RelUrl);
-                return Enumerable.Empty<RemoteSubtitleInfo>();
+                _logger.LogWarning(ex, "SubtitleCat: error fetching {Url}", row.RelUrl);
+                return Enumerable.Empty<SubtitleCandidate>();
             }
         });
 
         var allResults = await Task.WhenAll(tasks).ConfigureAwait(false);
         return allResults.SelectMany(r => r).ToList();
+    }
+
+    private static List<SearchRow> ParseSearchRows(string searchHtml, string query)
+    {
+        var queryTokens = TokenizeNormalized(query);
+        var rows = new List<SearchRow>();
+
+        foreach (Match tr in TableRowRegex.Matches(searchHtml))
+        {
+            var rowHtml = tr.Groups[1].Value;
+            var anchor = SearchAnchorRegex.Match(rowHtml);
+            if (!anchor.Success)
+                continue;
+
+            var relUrl = WebUtility.HtmlDecode(anchor.Groups[1].Value);
+            var slug = Uri.UnescapeDataString(WebUtility.HtmlDecode(anchor.Groups[3].Value));
+            var rawTitle = StripHtmlTags(WebUtility.HtmlDecode(anchor.Groups[4].Value));
+            var title = string.IsNullOrWhiteSpace(rawTitle) ? slug : rawTitle;
+
+            var isBot = rowHtml.Contains("++BOT++", StringComparison.OrdinalIgnoreCase)
+                || relUrl.Contains("%2B%2BBOT%2B%2B", StringComparison.OrdinalIgnoreCase);
+            var hasThumbsUp = rowHtml.Contains("👍", StringComparison.Ordinal)
+                || rowHtml.Contains("Rated good by users", StringComparison.OrdinalIgnoreCase);
+
+            var downloads = 0;
+            var dlMatch = DownloadsMetricRegex.Match(rowHtml);
+            if (dlMatch.Success)
+            {
+                var numeric = dlMatch.Groups[1].Value.Replace(",", string.Empty, StringComparison.Ordinal);
+                _ = int.TryParse(numeric, out downloads);
+            }
+
+            var (matchedCount, jaccard) = ScoreTitleMatch(queryTokens, title);
+            rows.Add(new SearchRow(relUrl, title, isBot, hasThumbsUp, downloads, matchedCount, jaccard));
+        }
+
+        if (rows.Count == 0)
+        {
+            foreach (Match anchor in SearchAnchorRegex.Matches(searchHtml))
+            {
+                var relUrl = WebUtility.HtmlDecode(anchor.Groups[1].Value);
+                var slug = Uri.UnescapeDataString(WebUtility.HtmlDecode(anchor.Groups[3].Value));
+                var rawTitle = StripHtmlTags(WebUtility.HtmlDecode(anchor.Groups[4].Value));
+                var title = string.IsNullOrWhiteSpace(rawTitle) ? slug : rawTitle;
+                var isBot = title.Contains("++BOT++", StringComparison.OrdinalIgnoreCase)
+                    || relUrl.Contains("%2B%2BBOT%2B%2B", StringComparison.OrdinalIgnoreCase);
+                var (matchedCount, jaccard) = ScoreTitleMatch(queryTokens, title);
+                rows.Add(new SearchRow(relUrl, title, isBot, false, 0, matchedCount, jaccard));
+            }
+        }
+
+        return rows
+            .DistinctBy(r => r.RelUrl, StringComparer.OrdinalIgnoreCase)
+            .ToList();
+    }
+
+    private static string StripHtmlTags(string text) =>
+        MultiSpace.Replace(HtmlTagRegex.Replace(text, " "), " ").Trim();
+
+    private static HashSet<string> TokenizeNormalized(string? text)
+    {
+        if (string.IsNullOrWhiteSpace(text))
+            return new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+        var decoded = WebUtility.HtmlDecode(text);
+        var normalized = decoded
+            .Replace('.', ' ')
+            .Replace('_', ' ')
+            .Replace('-', ' ')
+            .Replace('(', ' ')
+            .Replace(')', ' ')
+            .Replace('[', ' ')
+            .Replace(']', ' ')
+            .Replace('【', ' ')
+            .Replace('】', ' ');
+
+        return normalized
+            .Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries)
+            .Select(t => t.ToLowerInvariant())
+            .ToHashSet(StringComparer.Ordinal);
+    }
+
+    private static (int MatchedCount, double Jaccard) ScoreTitleMatch(HashSet<string> queryTokens, string title)
+    {
+        if (queryTokens.Count == 0)
+            return (0, 0);
+
+        var titleTokens = TokenizeNormalized(title);
+        if (titleTokens.Count == 0)
+            return (0, 0);
+
+        var matched = 0;
+        foreach (var token in queryTokens)
+        {
+            if (titleTokens.Contains(token))
+                matched++;
+        }
+
+        var union = queryTokens.Count + titleTokens.Count - matched;
+        var jaccard = union > 0 ? (double)matched / union : 0;
+        return (matched, jaccard);
+    }
+
+    private static int GetLanguagePriority(string detectedLang, string[] targetLangCodes)
+    {
+        for (var i = 0; i < targetLangCodes.Length; i++)
+        {
+            if (string.Equals(detectedLang, targetLangCodes[i], StringComparison.OrdinalIgnoreCase))
+                return i;
+        }
+        return int.MaxValue;
+    }
+
+    private async Task<HttpResponseMessage> SendThrottledAsync(
+        HttpClient client,
+        string url,
+        CancellationToken cancellationToken)
+    {
+        await _concurrencyGate.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
+        {
+            await WaitForRequestSlotAsync(cancellationToken).ConfigureAwait(false);
+
+            var response = await client.GetAsync(url, cancellationToken).ConfigureAwait(false);
+            if (response.StatusCode is HttpStatusCode.TooManyRequests or HttpStatusCode.ServiceUnavailable)
+            {
+                _logger.LogWarning("SubtitleCat rate-limited ({StatusCode}) for {Url}", (int)response.StatusCode, url);
+            }
+
+            response.EnsureSuccessStatusCode();
+            return response;
+        }
+        finally
+        {
+            _concurrencyGate.Release();
+        }
+    }
+
+    private async Task<string> GetStringThrottledAsync(
+        HttpClient client,
+        string url,
+        CancellationToken cancellationToken)
+    {
+        using var response = await SendThrottledAsync(client, url, cancellationToken).ConfigureAwait(false);
+        return await response.Content.ReadAsStringAsync(cancellationToken).ConfigureAwait(false);
+    }
+
+    private async Task WaitForRequestSlotAsync(CancellationToken cancellationToken)
+    {
+        await _paceGate.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
+        {
+            var minIntervalTicks = MinRequestIntervalMs * Stopwatch.Frequency / 1000;
+            var now = Stopwatch.GetTimestamp();
+            if (_nextRequestTimestamp > now)
+            {
+                var delayMs = (int)((_nextRequestTimestamp - now) * 1000 / Stopwatch.Frequency);
+                if (delayMs > 0)
+                    await Task.Delay(delayMs, cancellationToken).ConfigureAwait(false);
+                now = Stopwatch.GetTimestamp();
+            }
+
+            _nextRequestTimestamp = now + minIntervalTicks;
+        }
+        finally
+        {
+            _paceGate.Release();
+        }
     }
 
     private static string? ExtractLangSuffix(string srtUrl)
@@ -275,20 +529,41 @@ public class SubtitleCatProvider : ISubtitleProvider
         var url = DecodeId(id);
         _logger.LogDebug("SubtitleCat downloading: {Url}", url);
 
-        var client = _httpClientFactory.CreateClient();
-        client.DefaultRequestHeaders.UserAgent.ParseAdd(
-            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36");
+        using var client = CreateHttpClient();
 
         var langSuffix = ExtractLangSuffix(url);
         var language = langSuffix != null && ReverseLangMap.TryGetValue(langSuffix, out var iso) ? iso : string.Empty;
 
-        var stream = await client.GetStreamAsync(url, cancellationToken).ConfigureAwait(false);
+        using var response = await SendThrottledAsync(client, url, cancellationToken).ConfigureAwait(false);
+        var buffer = new MemoryStream();
+        await response.Content.CopyToAsync(buffer, cancellationToken).ConfigureAwait(false);
+        buffer.Position = 0;
 
         return new SubtitleResponse
         {
             Format = "srt",
             Language = language,
-            Stream = stream,
+            Stream = buffer,
         };
     }
+
+    public void Dispose()
+    {
+        _concurrencyGate.Dispose();
+        _paceGate.Dispose();
+    }
+
+    private sealed record SearchRow(
+        string RelUrl,
+        string Title,
+        bool IsBot,
+        bool HasThumbsUp,
+        int Downloads,
+        int MatchedTokenCount,
+        double JaccardSimilarity);
+
+    private sealed record SubtitleCandidate(
+        SearchRow Row,
+        int LangPriority,
+        RemoteSubtitleInfo Info);
 }
